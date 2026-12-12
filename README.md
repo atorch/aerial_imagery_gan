@@ -7,8 +7,8 @@ scenes (R, G, B, NIR).
 
 Both models can optionally be conditioned on per-pixel label maps (CDL land cover
 classes, roads, buildings). With labels you get "paint a map, get an aerial photo":
-give the model the label map of any area and it produces a matching image, at sizes
-much larger than the patches it was trained on.
+give the model the label map of a real area, or one you painted yourself, and it
+produces a matching image, at sizes much larger than the patches it was trained on.
 
 ## Setup
 
@@ -115,6 +115,49 @@ uv run aerial kid --checkpoint runs/<run>/checkpoints/last.pt --n 1000
 
 For the diffusion model, `--guidance-scale` (default 2) trades diversity for
 adherence to the labels, and `--sample-steps` (default 50) trades speed for quality.
+
+### From a label map of your own
+
+`--label-map` replaces `--scene`: the model follows a label map image that you made,
+with roads, water, buildings and fields wherever you put them. The model must have
+been trained with labels.
+
+```bash
+uv run aerial large --checkpoint runs/<run>/checkpoints/last.pt --label-map my_map.png --n 3
+```
+
+One pixel of the label map becomes one pixel of the generated image, at the
+resolution of the NAIP scenes. The map can have any width and height. Two formats
+are accepted:
+
+* **Color image** (an RGB PNG, for example), painted with the class colors below.
+  Colors that are close to a class color (from anti-aliased brushes or JPEG
+  compression) count as that class. The `labels.png` that `aerial large --scene`
+  writes uses these colors, so an easy way to start is to generate from a real
+  scene and then edit its `labels.png` in a paint program.
+* **Single band** (a grayscale PNG or a 1-band GeoTIFF), where each pixel value is a
+  class index.
+
+| Index | Class | Color |
+|------:|-------|-------|
+| 0 | other | `#3c281e` (60, 40, 30) |
+| 1 | buildings | `#dc1e1e` (220, 30, 30) |
+| 2 | roads | `#fafafa` (250, 250, 250) |
+| 3 | cdl_water | `#285adc` (40, 90, 220) |
+| 4 | cdl_developed | `#969696` (150, 150, 150) |
+| 5 | cdl_forest | `#14641e` (20, 100, 30) |
+| 6 | cdl_pasture | `#96d25a` (150, 210, 90) |
+| 7 | cdl_corn_soy | `#e6c83c` (230, 200, 60) |
+
+The classes and colors are defined in `src/aerial_imagery_gan/config.py`.
+Training and `--label-map` both print this table, with the share of pixels in each
+class.
+
+The output goes to `generated/<label map name>/`: `labels.png` (the map as the model
+read it, after colors were snapped to class colors) and `generated_<seed>.png` plus a
+NIR false color version for each of the `--n` images. The model learned from real
+label maps, so maps that resemble them (thin roads, fields with straight edges)
+will give more realistic images than arbitrary shapes.
 
 ## Tests
 

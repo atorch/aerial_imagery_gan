@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import rasterio
+from PIL import Image
 from rasterio.transform import from_origin
 
 from aerial_imagery_gan import data
@@ -88,6 +89,39 @@ def test_patch_sampler_skips_nodata(dataset: Path):
     assert onehot.shape == (16, N_LABEL_CHANNELS, 32, 32)
 
 
+def test_read_label_map_formats(tmp_path: Path):
+    palette = data.label_palette()
+    assert len({tuple(color) for color in palette}) == N_LABEL_CHANNELS, "class colors must differ"
+
+    rng = np.random.default_rng(0)
+    class_map = rng.integers(0, N_LABEL_CHANNELS, size=(30, 40), dtype=np.uint8)
+    rgb = data.colorize_labels(class_map[None])[0]
+
+    # Exact class colors, as in the labels.png files that `aerial large` writes
+    Image.fromarray(rgb).save(tmp_path / "exact.png")
+    assert np.array_equal(data.read_label_map(tmp_path / "exact.png"), class_map)
+
+    # Colors a little off (anti-aliased brushes, JPEG) snap to the nearest class color
+    soft = np.clip(rgb.astype(int) + rng.integers(-8, 9, size=rgb.shape), 0, 255)
+    Image.fromarray(soft.astype(np.uint8)).save(tmp_path / "soft.png")
+    assert np.array_equal(data.read_label_map(tmp_path / "soft.png"), class_map)
+
+    write_raster(tmp_path / "rgb.tif", np.moveaxis(rgb, -1, 0))
+    assert np.array_equal(data.read_label_map(tmp_path / "rgb.tif"), class_map)
+
+    # Single band: class indices
+    Image.fromarray(class_map).save(tmp_path / "indices.png")
+    assert np.array_equal(data.read_label_map(tmp_path / "indices.png"), class_map)
+    write_raster(tmp_path / "indices.tif", class_map)
+    assert np.array_equal(data.read_label_map(tmp_path / "indices.tif"), class_map)
+
+    bad = class_map.copy()
+    bad[0, 0] = N_LABEL_CHANNELS
+    Image.fromarray(bad).save(tmp_path / "bad.png")
+    with pytest.raises(ValueError, match="class indices"):
+        data.read_label_map(tmp_path / "bad.png")
+
+
 TINY = {
     "batch_size": 2,
     "gan_channels": 32,
@@ -98,6 +132,7 @@ TINY = {
     "sample_steps": 3,
     "device": "cpu",
 }
+TINY_FLAGS = [f"--{k.replace('_', '-')}={v}" for k, v in TINY.items()]
 
 
 @pytest.mark.parametrize("model", ["gan", "diffusion"])
@@ -128,11 +163,8 @@ def test_train_step_and_generate(dataset: Path, model: str, use_labels: bool):
 @pytest.mark.parametrize("model", ["gan", "diffusion"])
 def test_cli_train_resume_sample(dataset: Path, model: str, monkeypatch):
     monkeypatch.chdir(dataset)
-    tiny_flags = [f"--{k.replace('_', '-')}={v}" for k, v in TINY.items() if k != "device"] + [
-        "--device=cpu"
-    ]
     common = ["--patch-size=64", "--log-every=1", "--sample-every=2", "--checkpoint-every=2"]
-    main(["train", f"--model={model}", "--run-name=test", "--steps=4", *common, *tiny_flags])
+    main(["train", f"--model={model}", "--run-name=test", "--steps=4", *common, *TINY_FLAGS])
 
     run = dataset / "runs" / "test"
     assert (run / "samples" / "0000004.png").exists()
@@ -168,3 +200,47 @@ def test_cli_train_resume_sample(dataset: Path, model: str, monkeypatch):
     )
     out = dataset / "generated" / f"{scene.stem}_r0_c0_s128"
     assert (out / "generated_0.png").exists() and (out / "labels.png").exists()
+
+    # Feed that labels.png back in as a label map of our own
+    checkpoint = str(run / "checkpoints" / "ema_0000006.pt")
+    labels_png = out / "labels.png"
+    main(
+        [
+            "large",
+            "--checkpoint",
+            checkpoint,
+            "--label-map",
+            str(labels_png),
+            "--n=2",
+            "--device=cpu",
+        ]
+    )
+    round_trip = dataset / "generated" / "labels"
+    assert np.array_equal(
+        np.array(Image.open(round_trip / "labels.png")), np.array(Image.open(labels_png))
+    )
+    assert (round_trip / "generated_1.png").exists()
+
+    # A hand-made map whose width and height are not multiples of 16
+    painted = np.full((100, 90), class_index("cdl_forest"), dtype=np.uint8)
+    painted[40:46, :] = class_index("roads")
+    painted[60:, 50:] = class_index("cdl_water")
+    Image.fromarray(data.colorize_labels(painted[None])[0]).save(dataset / "painted.png")
+    main(["large", "--checkpoint", checkpoint, "--label-map", "painted.png", "--device=cpu"])
+    generated = Image.open(dataset / "generated" / "painted" / "generated_0.png")
+    assert generated.size == (90, 100)
+
+    with pytest.raises(SystemExit):  # the window flags are for --scene only
+        main(["large", "--checkpoint", checkpoint, "--label-map", "painted.png", "--row=8"])
+    with pytest.raises(SystemExit):  # one of --scene and --label-map is required
+        main(["large", "--checkpoint", checkpoint])
+
+
+def test_label_map_needs_label_conditioned_model(dataset: Path, monkeypatch):
+    monkeypatch.chdir(dataset)
+    flags = ["--patch-size=64", "--sample-every=1", "--checkpoint-every=1", *TINY_FLAGS]
+    main(["train", "--model=gan", "--labels=off", "--run-name=unconditional", "--steps=1", *flags])
+    Image.fromarray(np.zeros((32, 32), dtype=np.uint8)).save(dataset / "map.png")
+    checkpoint = str(dataset / "runs" / "unconditional" / "checkpoints" / "last.pt")
+    with pytest.raises(ValueError, match="without labels"):
+        main(["large", "--checkpoint", checkpoint, "--label-map", "map.png", "--device=cpu"])

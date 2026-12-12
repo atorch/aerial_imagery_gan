@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
 from tqdm import tqdm
@@ -13,13 +14,19 @@ from .data import (
     PatchSampler,
     batch_to_tensors,
     colorize_labels,
+    labels_to_onehot,
     load_scene,
     load_scenes,
+    print_class_frequencies,
+    read_label_map,
     save_grid,
     tensor_to_false_color,
     tensor_to_rgb,
 )
 from .train import load_trainer_from_checkpoint
+
+# Both models need image heights and widths that are multiples of this
+SIZE_MULTIPLE = 16
 
 
 def _generate(trainer, labels, n, h, w, seed, sample_steps, guidance_scale):
@@ -88,7 +95,7 @@ def sample_large(
     trainer, _, use_labels = load_trainer_from_checkpoint(checkpoint, torch_device)
     data = load_scene(Path(scene), use_labels)
     _, height, width = data.image.shape
-    size = min(size, height - row, width - col) // 16 * 16
+    size = min(size, height - row, width - col) // SIZE_MULTIPLE * SIZE_MULTIPLE
     image = data.image[None, :, row : row + size, col : col + size]
     label_map = (
         None if data.labels is None else data.labels[None, row : row + size, col : col + size]
@@ -102,6 +109,55 @@ def sample_large(
         Image.fromarray(colorize_labels(label_map)[0]).save(out_dir / "labels.png")
     for i in range(n):
         fake = _generate(trainer, labels, 1, size, size, seed + i, sample_steps, guidance_scale)
+        Image.fromarray(tensor_to_rgb(fake)[0]).save(out_dir / f"generated_{seed + i}.png")
+        Image.fromarray(tensor_to_false_color(fake)[0]).save(
+            out_dir / f"generated_{seed + i}_nir_r_g.png"
+        )
+    print(f"Saved images to {out_dir}")
+    return out_dir
+
+
+def sample_from_label_map(
+    checkpoint: str,
+    out: str,
+    label_map: str,
+    n: int = 1,
+    seed: int = 0,
+    sample_steps: int | None = None,
+    guidance_scale: float | None = None,
+    device: str = "auto",
+) -> Path:
+    """Generate images that follow a label map of your own (see `read_label_map`).
+
+    One pixel of the label map becomes one pixel of the generated image. Any width
+    and height work: the label map is padded to a multiple of SIZE_MULTIPLE by
+    repeating its edge pixels, and the generated images are cropped back to its size.
+    """
+    class_map = read_label_map(label_map)
+    print_class_frequencies([class_map])
+    out_dir = Path(out) / Path(label_map).stem
+    labels_path = out_dir / "labels.png"
+    if labels_path.resolve() == Path(label_map).resolve():
+        raise ValueError(f"Writing {labels_path} would overwrite the label map: pass another --out")
+
+    torch_device = pick_device(device)
+    print(f"Device: {describe_device(torch_device)}")
+    trainer, _, use_labels = load_trainer_from_checkpoint(checkpoint, torch_device)
+    if not use_labels:
+        raise ValueError(f"{checkpoint} was trained without labels, so it can't follow a label map")
+
+    height, width = class_map.shape
+    padded = np.pad(
+        class_map, ((0, -height % SIZE_MULTIPLE), (0, -width % SIZE_MULTIPLE)), mode="edge"
+    )
+    labels = labels_to_onehot(padded[None], torch_device)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # The label map as the model read it, after snapping colors to the class colors
+    Image.fromarray(colorize_labels(class_map[None])[0]).save(labels_path)
+    for i in range(n):
+        fake = _generate(trainer, labels, 1, *padded.shape, seed + i, sample_steps, guidance_scale)
+        fake = fake[:, :, :height, :width]
         Image.fromarray(tensor_to_rgb(fake)[0]).save(out_dir / f"generated_{seed + i}.png")
         Image.fromarray(tensor_to_false_color(fake)[0]).save(
             out_dir / f"generated_{seed + i}_nir_r_g.png"

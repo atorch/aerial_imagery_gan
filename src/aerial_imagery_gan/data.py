@@ -94,15 +94,89 @@ def load_scenes(naip_dir: str | Path, use_labels: bool) -> list[Scene]:
     scenes = [load_scene(p, use_labels) for p in find_naip_paths(naip_dir)]
     if use_labels:
         # Every 4th row and column is plenty for a frequency table
-        counts = sum(
-            np.bincount(s.labels[::4, ::4].ravel(), minlength=N_LABEL_CHANNELS) for s in scenes
-        )
-        names = ["other"] + [c.name for c in LABEL_CLASSES]
-        total = counts.sum()
-        print("Label class frequencies:")
-        for name, count in zip(names, counts):
-            print(f"  {name:>14}: {100 * count / total:5.1f}%")
+        print_class_frequencies([s.labels for s in scenes], stride=4)
     return scenes
+
+
+def label_names() -> list[str]:
+    """Class names, by class index (0 = "other")."""
+    return ["other"] + [c.name for c in LABEL_CLASSES]
+
+
+def label_palette() -> np.ndarray:
+    """(N_LABEL_CHANNELS, 3) uint8: the color of each class index in label map images."""
+    return np.array([OTHER_COLOR] + [c.color for c in LABEL_CLASSES], dtype=np.uint8)
+
+
+def print_class_frequencies(class_maps: list[np.ndarray], stride: int = 1) -> None:
+    counts = sum(
+        np.bincount(m[::stride, ::stride].ravel(), minlength=N_LABEL_CHANNELS) for m in class_maps
+    )
+    total = counts.sum()
+    print("Label class frequencies (index, name, color):")
+    for index, (name, color, count) in enumerate(zip(label_names(), label_palette(), counts)):
+        hex_color = "#" + bytes(color).hex()
+        print(f"  {index} {name:>14} {hex_color}: {100 * count / total:5.1f}%")
+
+
+def read_label_map(path: str | Path) -> np.ndarray:
+    """Read a label map image of your own as a uint8 class map (H, W).
+
+    Two encodings are accepted:
+
+    * Color (an RGB PNG, for example): each pixel's color is snapped to the nearest
+      class color in `label_palette()`, so colors softened by anti-aliased brushes or
+      JPEG compression still work. The labels.png files written by `aerial large` use
+      these colors, so one can be edited in a paint program and fed back in.
+    * Single band (a grayscale PNG or a 1-band GeoTIFF): each pixel value is a class
+      index, 0 for "other" and 1, 2, ... for LABEL_CLASSES in order.
+    """
+    path = Path(path)
+    if path.suffix.lower() in (".tif", ".tiff"):
+        with rasterio.open(path) as src:
+            bands = src.read()
+        if bands.shape[0] == 1:
+            return _check_class_indices(bands[0], path)
+        if bands.shape[0] < 3:
+            raise ValueError(f"{path} has {bands.shape[0]} bands, expected 1 (indices) or 3 (RGB)")
+        return _snap_to_palette(np.moveaxis(bands[:3], 0, -1), path)
+    with Image.open(path) as image:
+        if image.mode in ("L", "LA", "I", "I;16"):
+            return _check_class_indices(
+                np.array(image.convert("L") if image.mode == "LA" else image), path
+            )
+        rgb = np.array(image.convert("RGB"))
+    return _snap_to_palette(rgb, path)
+
+
+def _check_class_indices(values: np.ndarray, path: Path) -> np.ndarray:
+    invalid = (values < 0) | (values >= N_LABEL_CHANNELS) | (values != np.round(values))
+    if invalid.any():
+        examples = np.unique(values[invalid])[:10].tolist()
+        raise ValueError(
+            f"{path} has a single band, so its values should be class indices from 0 to "
+            f"{N_LABEL_CHANNELS - 1}, but it contains {examples}. "
+            "A label map painted with the class colors has to be saved as RGB."
+        )
+    return values.astype(np.uint8)
+
+
+def _snap_to_palette(rgb: np.ndarray, path: Path) -> np.ndarray:
+    rgb = rgb.astype(np.int32)
+    class_map = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    best = np.full(rgb.shape[:2], np.iinfo(np.int32).max, dtype=np.int32)
+    for index, color in enumerate(label_palette().astype(np.int32)):
+        distance = ((rgb - color) ** 2).sum(axis=-1)
+        closer = distance < best
+        class_map[closer] = index
+        best[closer] = distance[closer]
+    inexact = (best > 0).mean()
+    if inexact > 0:
+        print(
+            f"{100 * inexact:.1f}% of the pixels in {path} are not exactly a class color; "
+            "they were given the class of the nearest class color"
+        )
+    return class_map
 
 
 class PatchSampler:
@@ -195,8 +269,7 @@ def tensor_to_false_color(x: torch.Tensor) -> np.ndarray:
 
 def colorize_labels(labels: np.ndarray) -> np.ndarray:
     """uint8 class map (N, H, W) -> uint8 (N, H, W, 3)."""
-    palette = np.array([OTHER_COLOR] + [c.color for c in LABEL_CLASSES], dtype=np.uint8)
-    return palette[labels]
+    return label_palette()[labels]
 
 
 def save_grid(rows: list[np.ndarray], path: str | Path, pad: int = 2) -> None:

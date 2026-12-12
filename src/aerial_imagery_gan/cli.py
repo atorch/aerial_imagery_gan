@@ -62,13 +62,21 @@ def main(argv: list[str] | None = None) -> None:
     sample_parser.add_argument("--out", default="generated")
 
     large_parser = commands.add_parser(
-        "large", help="generate a large image from the labels of a window of a real scene"
+        "large",
+        help="generate a large image from the labels of a window of a real scene, "
+        "or from a label map image of your own",
     )
     _sampling_flags(large_parser)
-    large_parser.add_argument("--scene", required=True, help="path to a NAIP .tif")
-    large_parser.add_argument("--row", type=int, default=0)
-    large_parser.add_argument("--col", type=int, default=0)
-    large_parser.add_argument("--size", type=int, default=1024)
+    source = large_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--scene", help="path to a NAIP .tif: use the labels of a window of it")
+    source.add_argument(
+        "--label-map",
+        help="path to a label map image: an RGB image painted with the class colors, "
+        "or a single-band image of class indices (see the README)",
+    )
+    large_parser.add_argument("--row", type=int, help="--scene only: top of the window (0)")
+    large_parser.add_argument("--col", type=int, help="--scene only: left of the window (0)")
+    large_parser.add_argument("--size", type=int, help="--scene only: window size (1024)")
     large_parser.add_argument("--n", type=int, default=1)
     large_parser.add_argument("--out", default="generated")
 
@@ -98,9 +106,18 @@ def main(argv: list[str] | None = None) -> None:
 
         sample_patches(**args)
     elif command == "large":
-        from .sample import sample_large
+        from .sample import sample_from_label_map, sample_large
 
-        sample_large(**args)
+        window = {k: args.pop(k) for k in ("row", "col", "size")}
+        window = {k: v for k, v in window.items() if v is not None}
+        scene = args.pop("scene")
+        if scene is None:
+            if window:
+                parser.error("--row, --col and --size apply to --scene only")
+            sample_from_label_map(**args)
+        else:
+            args.pop("label_map")
+            sample_large(scene=scene, **window, **args)
     elif command == "kid":
         from .sample import kid
 
