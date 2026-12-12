@@ -73,6 +73,8 @@ def plot_losses(csv_path: Path, png_path: Path) -> None:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    if not csv_path.exists():  # nothing logged yet (a run shorter than log_every)
+        return
     with open(csv_path) as f:
         rows = list(csv.DictReader(f))
     if len(rows) < 2:
