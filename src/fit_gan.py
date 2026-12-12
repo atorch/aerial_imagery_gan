@@ -12,9 +12,9 @@ from constants import (
     NOISE_SHAPE,
     DISCRIMINATOR_INPUT_NOISE_STD_DEV,
     STEPS_PER_EPOCH,
-    LABEL_SMOOTHING_ALPHA,
     LABEL_CONFIG,
     N_LABEL_CLASSES,
+    PATCH_SHAPE,
 )
 from generator import get_naip_patch_generator, inverse_transform, transform
 from models import get_discriminator_model, get_generator_model
@@ -24,24 +24,13 @@ def discriminator_loss(real_output, fake_output):
 
     # "Real" refers to the discriminator's output on real images
     # "Fake" refers to the discriminator's output on the generator's images
-
-    cross_entropy = tf.keras.losses.BinaryCrossentropy()
-    real_loss = cross_entropy(
-        LABEL_SMOOTHING_ALPHA * tf.ones_like(real_output), real_output
-    )
-    fake_loss = cross_entropy(tf.zeros_like(fake_output), fake_output)
-
-    return real_loss + fake_loss
+    return -tf.reduce_mean(real_output) + tf.reduce_mean(fake_output)
 
 
-def generator_loss(fake_output, generated_images):
+def generator_loss(fake_output):
 
     # "Fake" refers to the discriminator's output on the generator's images
-
-    mse = tf.keras.losses.MeanSquaredError()
-    cross_entropy = tf.keras.losses.BinaryCrossentropy()
-
-    return cross_entropy(tf.ones_like(fake_output), fake_output)
+    return -tf.reduce_mean(fake_output)
 
 
 @tf.function
@@ -49,69 +38,76 @@ def train_step(
     image_batch, discriminator, generator, discriminator_optimizer, generator_optimizer
 ):
 
-    batch_size = image_batch.shape[0]
-    noise_shape = (batch_size,) + NOISE_SHAPE
-    input_noise = tf.random.normal(noise_shape)
+    naip_pixels = image_batch[0]
+    labels = image_batch[1]
 
-    # TODO Might be much cleaner to have multiple inputs for generator and discriminator...
-    cdl = image_batch[:, :, :, -N_LABEL_CLASSES:]
-    input_noise_and_cdl = tf.concat([input_noise, cdl], axis=-1)
+    batch_size = naip_pixels.shape[0]
+    noise_shape = (batch_size,) + NOISE_SHAPE    
 
-    with tf.GradientTape() as gen_tape, tf.GradientTape() as disc_tape:
+    # TODO Constant?
+    n_discriminator_steps = 5
+    for _ in range(n_discriminator_steps):
 
-        generated_pixels = generator(input_noise_and_cdl, training=True)
-        generated_pixels_and_cdl = tf.concat([generated_pixels, cdl], axis=-1)
-
-        # TODO Decrease noise std dev as the number of iterations increases?
+        input_noise = tf.random.normal(noise_shape, dtype=tf.dtypes.float32)
         discriminator_input_noise = tf.random.normal(
-            image_batch.shape, stddev=DISCRIMINATOR_INPUT_NOISE_STD_DEV
+            naip_pixels.shape, stddev=DISCRIMINATOR_INPUT_NOISE_STD_DEV, dtype=tf.dtypes.float32,
         )
 
-        real_output = discriminator(
-            image_batch + discriminator_input_noise, training=True
+        with tf.GradientTape() as disc_tape:
+            generated_pixels = generator([input_noise, labels], training=False)
+            real_output = discriminator(
+                [naip_pixels + discriminator_input_noise, labels], training=True
+            )
+            fake_output = discriminator(
+                [generated_pixels + discriminator_input_noise, labels], training=True
+            )
+            disc_loss = discriminator_loss(real_output, fake_output)
+
+        gradients_of_discriminator = disc_tape.gradient(
+            disc_loss, discriminator.trainable_variables
         )
+        discriminator_optimizer.apply_gradients(
+            zip(gradients_of_discriminator, discriminator.trainable_variables)
+        )
+
+    # TODO Put this in a smaller function, training step for generator?
+    with tf.GradientTape() as gen_tape:
+
+        generated_pixels = generator([input_noise, labels], training=True)
         fake_output = discriminator(
-            generated_pixels_and_cdl + discriminator_input_noise, training=True
+            [generated_pixels + discriminator_input_noise, labels], training=False
         )
-
-        gen_loss = generator_loss(fake_output, generated_pixels)
-        disc_loss = discriminator_loss(real_output, fake_output)
+        gen_loss = generator_loss(fake_output)
 
     gradients_of_generator = gen_tape.gradient(gen_loss, generator.trainable_variables)
-    gradients_of_discriminator = disc_tape.gradient(
-        disc_loss, discriminator.trainable_variables
-    )
-
     generator_optimizer.apply_gradients(
         zip(gradients_of_generator, generator.trainable_variables)
-    )
-    discriminator_optimizer.apply_gradients(
-        zip(gradients_of_discriminator, discriminator.trainable_variables)
     )
 
     return gen_loss, disc_loss
 
 
-def save_real_images(step, image_batch):
+def save_real_images(step, batch):
 
-    for image_index in range(image_batch.shape[0]):
+    # TODO Could also save labels?
+    pixels = batch[0]
+
+    for image_index in range(pixels.shape[0]):
         filename = f"./naip_patches/naip_patch_step_{step}_{image_index}.png"
 
-        real_image_rgb = inverse_transform(image_batch[image_index, :, :, :3]).astype(
+        real_image_rgb = inverse_transform(pixels[image_index, :, :, :3]).astype(
             int
         )
         plt.imsave(filename, real_image_rgb)
 
 
-def save_generator_output(generator_input, generator, discriminator, epoch):
+def save_generator_output(fixed_noise, fixed_labels, generator, discriminator, epoch):
 
-    fake_images = generator(generator_input)
+    fake_images = generator([fixed_noise, fixed_labels])
 
-    # TODO This would be much less messy with multi input models
-    cdl = generator_input[:, :, :, -N_LABEL_CLASSES:]
-    prediction = discriminator(np.concatenate([fake_images, cdl], axis=-1))
+    prediction = discriminator([fake_images, fixed_labels])
 
-    for image_index in range(generator_input.shape[0]):
+    for image_index in range(fixed_noise.shape[0]):
         fake_image_rgb = inverse_transform(
             fake_images[image_index, :, :, :3].numpy()
         ).astype(int)
@@ -125,36 +121,19 @@ def save_generator_output(generator_input, generator, discriminator, epoch):
         )
 
 
-def train(naip_patch_generator, epochs=400):
+def train(naip_patch_generator, epochs=800):
 
     discriminator = get_discriminator_model()
     generator = get_generator_model()
 
-    # TODO Firm this up.  Instead of starting with random weights, start
-    # with a saved generator that is already working reasonably well
-    # TODO Separate saved models by patch size?
-    # generator.load_weights(f"saved_models/generator_epoch_199")
+    # TODO Learning rates from constants file
+    generator_optimizer = tf.keras.optimizers.RMSprop(lr=0.00005)
+    discriminator_optimizer = tf.keras.optimizers.RMSprop(lr=0.00005)
 
-    generator_optimizer = tf.keras.optimizers.Adam(
-        learning_rate=LEARNING_RATE_GENERATOR, beta_1=0.5
-    )
-    discriminator_optimizer = tf.keras.optimizers.Adam(
-        learning_rate=LEARNING_RATE_DISCRIMINATOR, beta_1=0.5
-    )
-
-    # Generate images using the same noise (fixed input) at the end of each epoch
-    noise_shape = (3,) + NOISE_SHAPE
+    # Generate images using the same noise and labels (fixed input) at the end of each epoch
+    noise_shape = (BATCH_SIZE,) + NOISE_SHAPE
     fixed_noise = np.random.normal(size=noise_shape)
-
-    label_one_hot = np.zeros((3, NOISE_SHAPE[0], NOISE_SHAPE[1], N_LABEL_CLASSES))
-    label_one_hot[0, :20, :30, 0] = 1
-    label_one_hot[1, :, :, 0] = 1
-    label_one_hot[2, :, :, 3] = 1
-
-    # TODO Road?  Needs to be consistent with label config, can grab dynamically
-    label_one_hot[2, 5:10, :, 6] = 1
-
-    fixed_generator_input = np.concatenate([fixed_noise, label_one_hot], axis=-1)
+    fixed_labels = next(naip_patch_generator)[1]
 
     gen_losses, disc_losses = [], []
 
@@ -189,13 +168,13 @@ def train(naip_patch_generator, epochs=400):
 
         print("Time for epoch {} is {} sec".format(epoch, time.time() - start))
 
-        # Generate an image with the generator (same noise every time)
-        save_generator_output(fixed_generator_input, generator, discriminator, epoch)
+        # Generate an image with the generator (same noise and labels every time)
+        save_generator_output(fixed_noise, fixed_labels, generator, discriminator, epoch)
 
         prediction_on_real_images = discriminator(image_batch)
 
         description = (
-            f"discriminator wants to push these towards {LABEL_SMOOTHING_ALPHA}"
+            f"discriminator wants to push these up"
         )
         print(
             f"discriminator's prediction on real images ({description}):\n{prediction_on_real_images}"
@@ -203,32 +182,41 @@ def train(naip_patch_generator, epochs=400):
 
         generator.save_weights(f"saved_models/generator_epoch_{epoch}")
 
-    # TODO Plot losses
-    # TODO Also plot norm of gradients?
+    
     print(f"generator losses {gen_losses}")
     print(f"discriminator losses {disc_losses}")
 
-    # TODO Put this in a function
-    plt.plot(range(epochs), gen_losses)
+    # TODO Also plot norm of gradients?
+    save_loss_plot(gen_losses, disc_losses)
 
     return generator, discriminator
 
 
-def get_naip_mean_and_std(naip_scenes):
+def save_loss_plot(gen_losses, disc_losses):
+
+    epochs = len(gen_losses)
+    fig, ax = plt.subplots()
+
+    plt.grid(True, axis="y", alpha=0.25, color="grey")
+    plt.plot(range(epochs), gen_losses, "b--", label="generator loss")
+    plt.plot(range(epochs), disc_losses, "k-", label="discriminator loss")
+    plt.ylim(0, 5.5)
+    ax.legend()
+    plt.savefig("training_losses.png")
+
+
+def get_naip_means(naip_scenes):
 
     # Compute means and std deviations per band (R G B NIR)
     naip_sizes = [naip_scene.size for naip_scene in naip_scenes]
     naip_means = [naip_scene.mean(axis=(0, 1)) for naip_scene in naip_scenes]
-    naip_vars = [naip_scene.var(axis=(0, 1)) for naip_scene in naip_scenes]
 
     # Note: this produces the same result as
     #  np.hstack((X.flatten() for X, Y in naip_scenes)).mean()
     # but uses less memory
     naip_mean = np.average(naip_means, weights=naip_sizes, axis=0)
-    naip_var = np.average(naip_vars, weights=naip_sizes, axis=0)
-    naip_std = np.sqrt(naip_var)
 
-    return naip_mean.astype(np.float32), naip_std.astype(np.float32)
+    return naip_mean.astype(np.float32)
 
 
 def read_raster_values(raster_path):
@@ -247,7 +235,6 @@ def read_labeled_naip_values(naip_path):
     naip_X = read_raster_values(naip_path)
 
     # Note: we map NAIP pixel values in [0, 255] to [-1, 1]
-    # We _do not_ apply the transform to one hot encoded CDL
     # Careful: the NAIP values are originally unsigned integers!
     naip_X = transform(naip_X.astype(np.float32))
 
@@ -265,36 +252,28 @@ def read_labeled_naip_values(naip_path):
 
     labels_one_hot = []
     for label_name, dirname, label_codes in LABEL_CONFIG:
-        labels_one_hot.append(np.isin(annotations[dirname], label_codes))
+        labels_one_hot.append(np.isin(annotations[dirname], label_codes).astype(np.int32))
 
-    # Note: class labels (CDL annotations, roads, etc) are added as extra bands
-    return np.concatenate([naip_X,] + labels_one_hot, axis=-1)
+    # Note: the pixels and labels have the same spatial dimension, but a different number of bands
+    n_naip_bands = PATCH_SHAPE[2]
+    return {"pixels": naip_X[:, :, 0:n_naip_bands], "labels": np.concatenate(labels_one_hot, axis=-1)}
 
 
 def get_labeled_naip_scenes():
 
     naip_paths = glob.glob("./naip/*tif")
-    return [read_labeled_naip_values(naip_path) for naip_path in naip_paths]
+    return [read_labeled_naip_values(naip_path) for naip_path in naip_paths[0:3]]
 
 
 def main():
 
-    # TODO float16 to save memory?
     tf.keras.backend.set_floatx("float32")
 
     naip_scenes = get_labeled_naip_scenes()
 
-    naip_mean, naip_std = get_naip_mean_and_std(naip_scenes)
-
-    print(f"naip means: {naip_mean}")
-    print(f"naip std deviations: {naip_std}")
-
     naip_patch_generator = get_naip_patch_generator(naip_scenes)
 
-    # TODO Try training sequentially on larger and larger patches,
-    # reusing weights from previous patch size (except the FC part of the discriminator)
-    # For example, start on 64-by-64 pixel patches, then 128, then 256
-    generator, discriminator = train(naip_patch_generator)
+    generator, discriminator = train(naip_patch_generator)    
 
     # TODO Plots of gradient norms over time
     # TODO Plots of losses over time
