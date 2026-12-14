@@ -67,6 +67,20 @@ def append_csv_row(path: Path, row: dict) -> None:
         writer.writerow(row)
 
 
+def drop_csv_rows_after(path: Path, step: int) -> None:
+    if not path.exists():
+        return
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    kept = [row for row in rows if int(row["step"]) <= step]
+    if len(kept) == len(rows):
+        return
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(kept)
+
+
 def plot_losses(csv_path: Path, png_path: Path) -> None:
     import matplotlib
 
@@ -150,7 +164,7 @@ def train(cfg: TrainConfig, resume: str | None = None) -> Path:
         print(f"Resumed from {resume} at step {step}")
         del checkpoint
 
-    def checkpoint_payload(**extra):
+    def checkpoint_payload(step: int, **extra):
         return {
             "config": dataclasses.asdict(cfg),
             "use_labels": use_labels,
@@ -158,39 +172,54 @@ def train(cfg: TrainConfig, resume: str | None = None) -> Path:
             **extra,
         }
 
+    checkpoints = run_dir / "checkpoints"
     csv_path = run_dir / "losses.csv"
+    if step > 0:
+        # Rows logged after the checkpoint we resume from (by a run that was killed
+        # before it could save) would be logged again
+        drop_csv_rows_after(csv_path, step)
     running: dict[str, list[float]] = {}
     start = time.time()
 
     progress = tqdm(range(step, cfg.steps), initial=step, total=cfg.steps, dynamic_ncols=True)
-    for step in progress:
-        images, labels = sampler.sample(cfg.batch_size)
-        losses = trainer.train_step(*batch_to_tensors(images, labels, device))
-        for key, value in losses.items():
-            running.setdefault(key, []).append(value)
-        done = step + 1
+    try:
+        for step in progress:
+            images, labels = sampler.sample(cfg.batch_size)
+            losses = trainer.train_step(*batch_to_tensors(images, labels, device))
+            for key, value in losses.items():
+                running.setdefault(key, []).append(value)
+            done = step + 1
 
-        if done % cfg.log_every == 0:
-            means = {key: float(np.mean(values)) for key, values in running.items()}
-            running = {}
-            progress.set_postfix({k: f"{v:.3f}" for k, v in means.items()})
-            append_csv_row(csv_path, {"step": done, "seconds": round(time.time() - start), **means})
+            if done % cfg.log_every == 0:
+                means = {key: float(np.mean(values)) for key, values in running.items()}
+                running = {}
+                progress.set_postfix({k: f"{v:.3f}" for k, v in means.items()})
+                seconds = round(time.time() - start)
+                append_csv_row(csv_path, {"step": done, "seconds": seconds, **means})
 
-        if done % cfg.sample_every == 0 or done == cfg.steps:
-            save_samples(
-                trainer, fixed_images, fixed_labels, run_dir / "samples" / f"{done:07d}.png", device
-            )
-            plot_losses(csv_path, run_dir / "losses.png")
+            if done % cfg.sample_every == 0 or done == cfg.steps:
+                samples_path = run_dir / "samples" / f"{done:07d}.png"
+                save_samples(trainer, fixed_images, fixed_labels, samples_path, device)
+                plot_losses(csv_path, run_dir / "losses.png")
 
-        if done % cfg.checkpoint_every == 0 or done == cfg.steps:
-            step = done
-            checkpoints = run_dir / "checkpoints"
-            save_checkpoint(
-                checkpoints / "last.pt", checkpoint_payload(trainer=trainer.state_dict())
-            )
-            save_checkpoint(
-                checkpoints / f"ema_{done:07d}.pt", checkpoint_payload(ema=trainer.ema_state_dict())
-            )
+            if done % cfg.checkpoint_every == 0 or done == cfg.steps:
+                save_checkpoint(
+                    checkpoints / "last.pt", checkpoint_payload(done, trainer=trainer.state_dict())
+                )
+                save_checkpoint(
+                    checkpoints / f"ema_{done:07d}.pt",
+                    checkpoint_payload(done, ema=trainer.ema_state_dict()),
+                )
+    except KeyboardInterrupt:
+        # Ctrl-C: keep the progress since the last checkpoint. trainer.step counts the
+        # training steps that completed.
+        progress.close()
+        print(f"\nInterrupted at step {trainer.step}, saving {checkpoints / 'last.pt'}")
+        save_checkpoint(
+            checkpoints / "last.pt", checkpoint_payload(trainer.step, trainer=trainer.state_dict())
+        )
+        print(f"Resume with: aerial train --resume {checkpoints / 'last.pt'}")
+        return run_dir
 
     print(f"Done. Samples and checkpoints are in {run_dir}")
     return run_dir

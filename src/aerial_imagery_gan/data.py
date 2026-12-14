@@ -203,7 +203,8 @@ class PatchSampler:
 
     def _one(self) -> tuple[np.ndarray, np.ndarray | None]:
         p = self.patch_size
-        for _ in range(100):
+        tries = 100
+        for _ in range(tries):
             scene = self.scenes[self.rng.choice(len(self.scenes), p=self.scene_weights)]
             _, height, width = scene.image.shape
             row = self.rng.integers(0, height - p + 1)
@@ -211,6 +212,12 @@ class PatchSampler:
             image = scene.image[:, row : row + p, col : col + p]
             if (image == 0).all(axis=0).mean() <= self.max_nodata_fraction:
                 break
+        else:
+            raise RuntimeError(
+                f"{tries} random {p}x{p} patches in a row had more than "
+                f"{self.max_nodata_fraction:.0%} nodata pixels (all bands 0). Are the scenes "
+                "mostly empty? A higher --max-nodata-fraction would accept such patches."
+            )
         labels = None if scene.labels is None else scene.labels[row : row + p, col : col + p]
 
         if self.augment:

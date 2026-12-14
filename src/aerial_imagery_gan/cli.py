@@ -44,6 +44,14 @@ def _sampling_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--guidance-scale", type=float, default=None, help="diffusion only: CFG scale"
     )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=None,
+        help="diffusion only: sample images larger than this in overlapping tiles of this "
+        "size (default: the training patch size; 0: the whole image at once, which needs "
+        "far more GPU memory)",
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

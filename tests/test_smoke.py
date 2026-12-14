@@ -244,3 +244,95 @@ def test_label_map_needs_label_conditioned_model(dataset: Path, monkeypatch):
     checkpoint = str(dataset / "runs" / "unconditional" / "checkpoints" / "last.pt")
     with pytest.raises(ValueError, match="without labels"):
         main(["large", "--checkpoint", checkpoint, "--label-map", "map.png", "--device=cpu"])
+
+
+def test_patch_sampler_gives_up_on_empty_scenes(dataset: Path):
+    scenes = data.load_scenes(dataset / "naip", use_labels=False)
+    for scene in scenes:
+        scene.image[:] = 0
+    with pytest.raises(RuntimeError, match="nodata"):
+        data.PatchSampler(scenes, 32).sample(1)
+
+
+@pytest.mark.parametrize("model", ["gan", "diffusion"])
+def test_resume_uses_configured_learning_rates(model: str):
+    import torch
+
+    trainer = make_trainer(TrainConfig(model=model, **TINY), False, torch.device("cpu"))
+    state = trainer.state_dict()
+    new_rates = {"lr_generator": 1e-5, "lr_discriminator": 2e-5, "lr_diffusion": 3e-5}
+    resumed = make_trainer(
+        TrainConfig(model=model, **TINY, **new_rates), False, torch.device("cpu")
+    )
+    resumed.load_state_dict(state)
+    if model == "gan":
+        assert resumed.opt_g.param_groups[0]["lr"] == 1e-5
+        assert resumed.opt_d.param_groups[0]["lr"] == 2e-5
+    else:
+        assert resumed.opt.param_groups[0]["lr"] == 3e-5
+
+
+def test_diffusion_tiled_sampling(dataset: Path):
+    import torch
+
+    from aerial_imagery_gan.diffusion import tile_starts
+
+    assert tile_starts(1024, 128, 96) == [0, 96, 192, 288, 384, 480, 576, 672, 768, 864, 896]
+    assert tile_starts(64, 128, 96) == [0]
+
+    cfg = TrainConfig(model="diffusion", patch_size=32, **TINY)
+    trainer = make_trainer(cfg, True, torch.device("cpu"))
+    scenes = data.load_scenes(dataset / "naip", use_labels=True)
+    labels = data.labels_to_onehot(scenes[0].labels[None, :64, :96], "cpu")
+
+    # Blending: for a model that works pixel by pixel, tiles must add up to the same
+    # velocity as the whole image (every pixel covered, weights normalized, labels
+    # cropped along with the image)
+    x = torch.randn(2, 4, 64, 96)
+    labels2 = labels.expand(2, -1, -1, -1)
+    t = torch.tensor(0.5)
+    pixelwise = trainer._velocity
+    trainer._velocity = lambda model, x, t, labels, scale: 2 * x + labels.argmax(1, keepdim=True)
+    tiled = trainer._tiled_velocity(None, x, t, labels2, 2.0, tile=32)
+    assert torch.allclose(tiled, 2 * x + labels2.argmax(1, keepdim=True), atol=1e-5)
+    trainer._velocity = pixelwise
+
+    a = trainer.generate(labels, 1, 64, 96, seed=1)  # tiles of the patch size, 32
+    b = trainer.generate(labels, 1, 64, 96, seed=1)
+    assert a.shape == (1, 4, 64, 96) and torch.isfinite(a).all()
+    assert torch.equal(a, b), "same seed should give the same image"
+    # One tile that covers the image is the same as no tiling
+    whole = trainer.generate(labels, 1, 64, 96, seed=1, tile_size=0)
+    assert torch.equal(trainer.generate(labels, 1, 64, 96, seed=1, tile_size=96), whole)
+    with pytest.raises(ValueError, match="tile size"):
+        trainer.generate(labels, 1, 64, 96, seed=1, tile_size=18)
+
+
+def test_ctrl_c_saves_checkpoint(dataset: Path, monkeypatch):
+    import torch
+
+    from aerial_imagery_gan.gan import GANTrainer
+
+    original = GANTrainer.train_step
+
+    def interrupted_train_step(self, real, labels):
+        if self.step == 3:
+            raise KeyboardInterrupt
+        return original(self, real, labels)
+
+    monkeypatch.chdir(dataset)
+    monkeypatch.setattr(GANTrainer, "train_step", interrupted_train_step)
+    flags = ["--patch-size=64", "--log-every=1", "--checkpoint-every=100", *TINY_FLAGS]
+    main(["train", "--model=gan", "--run-name=interrupted", "--steps=100", *flags])
+    last = dataset / "runs" / "interrupted" / "checkpoints" / "last.pt"
+    assert torch.load(last, weights_only=False)["step"] == 3
+
+    # A loss row logged after the checkpoint (by a run killed before it could save)
+    # is dropped on resume instead of being logged twice
+    csv_path = dataset / "runs" / "interrupted" / "losses.csv"
+    rows = csv_path.read_text().strip().splitlines()
+    csv_path.write_text("\n".join(rows + [rows[-1].replace("3,", "4,", 1)]) + "\n")
+    monkeypatch.setattr(GANTrainer, "train_step", original)
+    main(["train", "--resume", str(last), "--steps=5"])
+    steps = [line.split(",")[0] for line in csv_path.read_text().strip().splitlines()[1:]]
+    assert steps == ["1", "2", "3", "4", "5"]

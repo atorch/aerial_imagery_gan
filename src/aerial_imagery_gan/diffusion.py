@@ -8,8 +8,11 @@
 * Labels (when used) are concatenated to the U-Net input. They are dropped for a
   fraction of training examples, which enables classifier-free guidance at
   sampling time: a guidance scale above 1 makes samples follow the labels more closely.
-* The U-Net is convolutional (plus self-attention at the lowest resolution), so it
-  can also sample images larger than the training patches.
+* Images larger than the training patches are sampled in overlapping tiles of the
+  training patch size: at every Euler step, the velocities predicted for the tiles
+  are blended where the tiles overlap (as in MultiDiffusion, Bar-Tal et al. 2023).
+  Memory stays bounded at any image size, and the self-attention at the lowest
+  resolution sees as much context as it did in training.
 """
 
 from __future__ import annotations
@@ -23,8 +26,23 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
-from .common import count_params, ema_update, group_norm, seeded_randn
+from .common import count_params, ema_update, group_norm, seeded_randn, set_learning_rate
 from .config import N_BANDS, N_LABEL_CHANNELS, TrainConfig
+
+
+def tile_starts(length: int, tile: int, stride: int) -> list[int]:
+    """Offsets of tiles of size `tile`, `stride` apart, covering [0, length). The last
+    tile ends flush with the end."""
+    if length <= tile:
+        return [0]
+    return list(range(0, length - tile, stride)) + [length - tile]
+
+
+def blend_ramp(size: int, overlap: int, device: torch.device) -> torch.Tensor:
+    """Tile weights along one axis: rise over `overlap` pixels at each edge, flat (1) in
+    the middle, and never 0, so a pixel covered by one tile only still gets its value."""
+    i = torch.arange(size, device=device, dtype=torch.float32)
+    return torch.minimum(i + 1, size - i).clamp(max=overlap) / overlap
 
 
 def timestep_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
@@ -253,6 +271,44 @@ class DiffusionTrainer:
         ).chunk(2)
         return v_uncond + guidance_scale * (v_cond - v_uncond)
 
+    # Tiles (times n images) per forward pass when sampling in tiles: about a training
+    # batch, so that memory use stays close to that of training
+    max_tile_batch = 8
+
+    def _tiled_velocity(self, model, x, t, labels, guidance_scale, tile: int):
+        """The velocity of a large image, from overlapping tiles of at most tile x tile."""
+        n, _, height, width = x.shape
+        tile_h, tile_w = min(tile, height), min(tile, width)
+        if (tile_h, tile_w) == (height, width):
+            return self._velocity(model, x, t, labels, guidance_scale)
+        overlap_h, overlap_w = max(tile_h // 4, 1), max(tile_w // 4, 1)
+        windows = [
+            (top, left)
+            for top in tile_starts(height, tile_h, tile_h - overlap_h)
+            for left in tile_starts(width, tile_w, tile_w - overlap_w)
+        ]
+        weight = (
+            blend_ramp(tile_h, overlap_h, x.device)[:, None]
+            * blend_ramp(tile_w, overlap_w, x.device)[None]
+        )
+        v = torch.zeros_like(x)
+        total_weight = x.new_zeros(height, width)
+        per_pass = max(self.max_tile_batch // n, 1)
+        for i in range(0, len(windows), per_pass):
+            chunk = windows[i : i + per_pass]
+            crops = [(slice(r, r + tile_h), slice(c, c + tile_w)) for r, c in chunk]
+            x_tiles = torch.cat([x[:, :, rows, cols] for rows, cols in crops])
+            label_tiles = (
+                None
+                if labels is None
+                else torch.cat([labels[:, :, rows, cols] for rows, cols in crops])
+            )
+            v_tiles = self._velocity(model, x_tiles, t, label_tiles, guidance_scale)
+            for (rows, cols), v_tile in zip(crops, v_tiles.split(n)):
+                v[:, :, rows, cols] += v_tile * weight
+                total_weight[rows, cols] += weight
+        return v / total_weight
+
     @torch.no_grad()
     def generate(
         self,
@@ -264,10 +320,18 @@ class DiffusionTrainer:
         use_ema: bool = True,
         steps: int | None = None,
         guidance_scale: float | None = None,
+        tile_size: int | None = None,
     ) -> torch.Tensor:
+        """`tile_size`: images larger than this are sampled in overlapping tiles of this
+        size. Defaults to the training patch size; 0 samples the whole image at once."""
         f = self.model.downsample_factor
         if height % f or width % f:
             raise ValueError(f"Diffusion output height and width must be multiples of {f}")
+        tile_size = self.cfg.patch_size if tile_size is None else tile_size
+        if tile_size == 0:
+            tile_size = max(height, width)
+        if tile_size < f or tile_size % f:
+            raise ValueError(f"Diffusion tile size must be a positive multiple of {f}")
         model = self.model_ema if use_ema else self.model
         was_training = model.training
         model.eval()
@@ -277,7 +341,8 @@ class DiffusionTrainer:
         x = seeded_randn((n, N_BANDS, height, width), seed, self.device)
         times = torch.linspace(1.0, 0.0, steps + 1, device=self.device)
         for t, t_next in pairwise(times):
-            x = x + (t_next - t) * self._velocity(model, x, t, labels, guidance_scale)
+            v = self._tiled_velocity(model, x, t, labels, guidance_scale, tile_size)
+            x = x + (t_next - t) * v
         model.train(was_training)
         return x.clamp(-1, 1)
 
@@ -293,6 +358,9 @@ class DiffusionTrainer:
         self.model.load_state_dict(state["model"])
         self.model_ema.load_state_dict(state["model_ema"])
         self.opt.load_state_dict(state["opt"])
+        # The optimizer state carries the learning rate it was saved with: use the
+        # configured one, so that --lr-diffusion works when resuming
+        set_learning_rate(self.opt, self.cfg.lr_diffusion)
         self.step = state["step"]
 
     def ema_state_dict(self) -> dict:

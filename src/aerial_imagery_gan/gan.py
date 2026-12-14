@@ -29,7 +29,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.parametrizations import spectral_norm
 
-from .common import count_params, ema_update, seeded, seeded_randn
+from .common import count_params, ema_update, seeded, seeded_randn, set_learning_rate
 from .config import N_BANDS, N_LABEL_CHANNELS, TrainConfig
 
 
@@ -291,6 +291,10 @@ class GANTrainer:
         self.generator_ema.load_state_dict(state["generator_ema"])
         self.opt_g.load_state_dict(state["opt_g"])
         self.opt_d.load_state_dict(state["opt_d"])
+        # The optimizer states carry the learning rates they were saved with: use the
+        # configured ones, so that --lr-generator and --lr-discriminator work when resuming
+        set_learning_rate(self.opt_g, self.cfg.lr_generator)
+        set_learning_rate(self.opt_d, self.cfg.lr_discriminator)
         self.step = state["step"]
 
     def ema_state_dict(self) -> dict:

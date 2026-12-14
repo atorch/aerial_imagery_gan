@@ -15,9 +15,11 @@ produces a matching image, at sizes much larger than the patches it was trained 
 Install [uv](https://docs.astral.sh/uv/), then:
 
 ```bash
-uv sync                    # creates .venv and uv.lock
+uv sync                    # creates .venv with the versions pinned in uv.lock
 uv sync --extra metrics    # optional: also installs the KID metric (torchmetrics)
 ```
+
+The environment takes about 5.5 GB of disk, most of it PyTorch and its CUDA libraries.
 
 On Linux, PyTorch comes from the CUDA 11.8 wheel index (see `[tool.uv.sources]`
 in `pyproject.toml`). CUDA 11.8 is the newest CUDA that runs on NVIDIA driver 470,
@@ -60,6 +62,22 @@ The defaults (128×128 patches, batch size 8, float32) are sized for a 4 GB Pasc
 GPU. Mixed precision and `torch.compile` are left out on purpose: Pascal GPUs have
 no tensor cores, and Triton (which `torch.compile` uses) needs a newer GPU.
 
+Measured on a Quadro P2000 (4 GB), with the 17 scenes in `naip/`:
+
+| | GAN | diffusion |
+|---|---|---|
+| Training speed | 1.1–1.2 steps/s (about 4,300 steps/hour) | about 1 step/s (3,500 steps/hour) |
+| Peak GPU memory (PyTorch, while training) | about 3 GiB | about 3 GiB |
+| `checkpoints/last.pt` | 200 MB | 305 MB |
+| Each `checkpoints/ema_*.pt` | 33 MB | 76 MB |
+
+Reading the scenes takes under a minute, and training uses about 6.5 GB of RAM. The
+200,000 steps that `--steps` defaults to would take two days or more, but you don't
+have to wait that long: sample grids appear every 1,000 steps (about 15 minutes) and
+checkpoints every 5,000 steps (70 to 85 minutes). A 200,000 step run writes 40 `ema_*.pt` files: 1.3 GB for
+the GAN, 3 GB for diffusion. The peak memory leaves little room on a 4 GB card, so
+close other programs that use the GPU (`nvidia-smi` lists them) before training.
+
 Each run writes to `runs/<model>_<timestamp>/`:
 
 * `samples/0001000.png` and so on: the same fixed real patches every time. Rows,
@@ -75,7 +93,10 @@ Each run writes to `runs/<model>_<timestamp>/`:
 * `checkpoints/last.pt` (full state, for resuming) and `checkpoints/ema_*.pt`
   (generator weights only, for sampling)
 
-Resume an interrupted run (flags you pass override the stored config):
+Press Ctrl-C to stop training: the run saves `checkpoints/last.pt` at the current
+step before it exits. Resume it, or a run that crashed, from its `last.pt` (flags you
+pass override the stored config, and `--steps` is the total number of steps, so it can
+extend a finished run):
 
 ```bash
 uv run aerial train --resume runs/gan_20261105_120000/checkpoints/last.pt --steps 300000
@@ -115,6 +136,17 @@ uv run aerial kid --checkpoint runs/<run>/checkpoints/last.pt --n 1000
 
 For the diffusion model, `--guidance-scale` (default 2) trades diversity for
 adherence to the labels, and `--sample-steps` (default 50) trades speed for quality.
+
+The GAN generates a large image in one pass, in a few seconds. On a 4 GB GPU it can
+go up to about 1024×1024 pixels; larger sizes run out of GPU memory.
+
+The diffusion model generates images larger than its training patches in overlapping
+tiles of the training patch size, blended at every sampling step, so GPU memory
+stays at about 1.5 GiB at any image size. It is slow: a 1024×1024 image takes about 7
+minutes on the P2000 (about 3.5 with `--sample-steps 25`). `--tile-size` sets the
+tile size: larger tiles give the model more context than it saw in training, and
+`--tile-size 0` samples the whole image at once, which needs more than 4 GB of GPU
+memory at 1024×1024.
 
 ### From a label map of your own
 

@@ -29,15 +29,19 @@ from .train import load_trainer_from_checkpoint
 SIZE_MULTIPLE = 16
 
 
-def _generate(trainer, labels, n, h, w, seed, sample_steps, guidance_scale):
-    kwargs = {}
+def _generate(trainer, labels, n, h, w, seed, sample_steps, guidance_scale, tile_size=None):
     if trainer.cfg.model != "diffusion":
         return trainer.generate(labels, n, h, w, seed=seed)
-    if sample_steps is not None:
-        kwargs["steps"] = sample_steps
-    if guidance_scale is not None:
-        kwargs["guidance_scale"] = guidance_scale
-    return trainer.generate(labels, n, h, w, seed=seed, **kwargs)
+    return trainer.generate(
+        labels,
+        n,
+        h,
+        w,
+        seed=seed,
+        steps=sample_steps,
+        guidance_scale=guidance_scale,
+        tile_size=tile_size,
+    )
 
 
 def sample_patches(
@@ -49,6 +53,7 @@ def sample_patches(
     naip_dir: str | None = None,
     sample_steps: int | None = None,
     guidance_scale: float | None = None,
+    tile_size: int | None = None,
     device: str = "auto",
 ) -> Path:
     """A grid of generated patches, next to real patches (and their label maps)."""
@@ -60,7 +65,7 @@ def sample_patches(
     images, label_maps = PatchSampler(scenes, size, seed=seed).sample(n)
     real, labels = batch_to_tensors(images, label_maps, torch_device)
     fakes = [
-        _generate(trainer, labels, n, size, size, seed + i, sample_steps, guidance_scale)
+        _generate(trainer, labels, n, size, size, seed + i, sample_steps, guidance_scale, tile_size)
         for i in range(2)
     ]
     rows = [] if label_maps is None else [colorize_labels(label_maps)]
@@ -83,6 +88,7 @@ def sample_large(
     seed: int = 0,
     sample_steps: int | None = None,
     guidance_scale: float | None = None,
+    tile_size: int | None = None,
     device: str = "auto",
 ) -> Path:
     """Generate a large image from the label map of a window of a real NAIP scene.
@@ -108,7 +114,9 @@ def sample_large(
     if label_map is not None:
         Image.fromarray(colorize_labels(label_map)[0]).save(out_dir / "labels.png")
     for i in range(n):
-        fake = _generate(trainer, labels, 1, size, size, seed + i, sample_steps, guidance_scale)
+        fake = _generate(
+            trainer, labels, 1, size, size, seed + i, sample_steps, guidance_scale, tile_size
+        )
         Image.fromarray(tensor_to_rgb(fake)[0]).save(out_dir / f"generated_{seed + i}.png")
         Image.fromarray(tensor_to_false_color(fake)[0]).save(
             out_dir / f"generated_{seed + i}_nir_r_g.png"
@@ -125,6 +133,7 @@ def sample_from_label_map(
     seed: int = 0,
     sample_steps: int | None = None,
     guidance_scale: float | None = None,
+    tile_size: int | None = None,
     device: str = "auto",
 ) -> Path:
     """Generate images that follow a label map of your own (see `read_label_map`).
@@ -156,7 +165,9 @@ def sample_from_label_map(
     # The label map as the model read it, after snapping colors to the class colors
     Image.fromarray(colorize_labels(class_map[None])[0]).save(labels_path)
     for i in range(n):
-        fake = _generate(trainer, labels, 1, *padded.shape, seed + i, sample_steps, guidance_scale)
+        fake = _generate(
+            trainer, labels, 1, *padded.shape, seed + i, sample_steps, guidance_scale, tile_size
+        )
         fake = fake[:, :, :height, :width]
         Image.fromarray(tensor_to_rgb(fake)[0]).save(out_dir / f"generated_{seed + i}.png")
         Image.fromarray(tensor_to_false_color(fake)[0]).save(
@@ -174,6 +185,7 @@ def kid(
     naip_dir: str | None = None,
     sample_steps: int | None = None,
     guidance_scale: float | None = None,
+    tile_size: int | None = None,
     device: str = "auto",
 ) -> tuple[float, float]:
     """Kernel Inception Distance between real and generated RGB patches (lower is better).
@@ -201,7 +213,9 @@ def kid(
         images, label_maps = sampler.sample(b)
         real, labels = batch_to_tensors(images, label_maps, torch_device)
         size = cfg.patch_size
-        fake = _generate(trainer, labels, b, size, size, seed + start, sample_steps, guidance_scale)
+        fake = _generate(
+            trainer, labels, b, size, size, seed + start, sample_steps, guidance_scale, tile_size
+        )
         metric.update(to_uint8_rgb(real), real=True)
         metric.update(to_uint8_rgb(fake), real=False)
     mean, std = (float(v) for v in metric.compute())

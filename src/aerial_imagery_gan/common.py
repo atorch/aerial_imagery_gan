@@ -55,6 +55,11 @@ def ema_update(ema: nn.Module, model: nn.Module, decay: float, step: int) -> Non
         b_ema.copy_(b)
 
 
+def set_learning_rate(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+
+
 def count_params(module: nn.Module) -> str:
     return f"{sum(p.numel() for p in module.parameters()) / 1e6:.1f}M"
 
